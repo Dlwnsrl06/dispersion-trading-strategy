@@ -112,8 +112,7 @@ share the same math.
 | `data_pipeline.py` | Pulls live option chains and price history from yfinance. Finds the near-ATM contract at a matching expiry per ticker. |
 | `main.py` | Runs the whole live path end to end and prints today's implied correlation, realized correlation, and the spread. |
 
-Track A produces **one data point** — today's. That's enough to prove the math
-and plumbing work, and nothing more.
+Track A produces **one data point**.
 
 It is verified working end to end: it fetches live SPY plus 150-component
 options via yfinance, solves IVs, computes implied correlation, fetches price
