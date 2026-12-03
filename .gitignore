@@ -6,3 +6,5 @@ data/atm_straddles.csv
 data/secprd.csv
 data/raw_closes.csv
 data/secids.txt
+__pycache__/
+.DS_Store
