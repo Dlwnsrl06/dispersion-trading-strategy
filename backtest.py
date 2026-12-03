@@ -46,7 +46,7 @@ def run_backtest(spread_df, notional=1_000_000, transaction_cost_bps=5):
     df = spread_df.copy()
     df["position_change"] = df["position"].diff().fillna(0).abs()
 
-    daily_spread_change = -df["spread"].diff()  # spread shrinking = profit while in position
+    daily_spread_change = -df["implied"].diff()  
     df["pnl"] = df["position"].shift(1).fillna(0) * daily_spread_change * notional
 
     cost = df["position_change"] * (transaction_cost_bps / 10_000) * notional

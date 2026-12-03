@@ -1,6 +1,6 @@
 import pandas as pd
 import numpy as np
-from signal import build_signal_table
+from trade_signal import build_signal_table
 from backtest import run_backtest, summarize_backtest
 
 correlation_history = pd.read_csv("data/correlation_history.csv")

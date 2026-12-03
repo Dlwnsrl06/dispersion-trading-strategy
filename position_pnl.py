@@ -190,8 +190,10 @@ def build_position(by_ticker_date, price_history, weights_by_quarter, entry_date
         "put_strike": index_row["put_strike"],
         "units": 1.0,
         "side": "short",
-        "last_call_iv": index_row["call_iv"],
-        "last_put_iv": index_row["put_iv"],
+        "call_iv": index_row["call_iv"],
+        "put_iv": index_row["put_iv"],
+        "call_half": (index_row["call_offer"] - index_row["call_bid"]) / 2,
+        "put_half": (index_row["put_offer"] - index_row["put_bid"]) / 2,
     }
 
     component_legs = []
@@ -210,8 +212,10 @@ def build_position(by_ticker_date, price_history, weights_by_quarter, entry_date
             "put_strike": row["put_strike"],
             "units": units,
             "side": "long",
-            "last_call_iv": row["call_iv"],
-            "last_put_iv": row["put_iv"],
+            "call_iv": row["call_iv"],
+            "put_iv": row["put_iv"],
+            "call_half": (row["call_offer"] - row["call_bid"]) / 2,
+            "put_half": (row["put_offer"] - row["put_bid"]) / 2,
         })
 
     if not component_legs:
@@ -220,240 +224,137 @@ def build_position(by_ticker_date, price_history, weights_by_quarter, entry_date
     return {"index": index_leg, "components": component_legs}
 
 
-def mark_leg(quote_by_key, leg, date, S, r):
-    """
-    Marks one leg on `date`. Returns (call_mark, put_mark, quote_source),
-    where quote_source is one of:
-      "real"     - priced from an actual observed bid/ask that day
-      "settled"  - at/after the leg's own expiry, priced at pure
-                   intrinsic value from spot, no model involved
-      "fallback" - no real quote exists (the DTE "dark zone"), priced
-                   via Black-Scholes using the last observed IV
-
-    Mutates leg's last_call_iv/last_put_iv in place whenever a real
-    quote is found, so the "last observed" IV carries forward correctly
-    across days spent in the dark zone.
-    """
-    dte_remaining = (leg["exdate"] - date).days
-
-    if dte_remaining <= 0:
-        call_mark = max(S - leg["call_strike"], 0.0)
-        put_mark = max(leg["put_strike"] - S, 0.0)
-        return call_mark, put_mark, "settled"
-
-    row = quote_by_key.get((leg["ticker"], leg["exdate"], date))
-    if row is not None:
-        leg["last_call_iv"] = row.call_iv
-        leg["last_put_iv"] = row.put_iv
-        call_mark = (row.call_bid + row.call_offer) / 2
-        put_mark = (row.put_bid + row.put_offer) / 2
-        return call_mark, put_mark, "real"
-
-    T = dte_remaining / 365
-    call_mark = bs_price(S, leg["call_strike"], T, r, leg["last_call_iv"], "call")
-    put_mark = bs_price(S, leg["put_strike"], T, r, leg["last_put_iv"], "put")
-    return call_mark, put_mark, "fallback"
+def load_raw_prices(path):
+    """Unadjusted closes. Columns: date, ticker, close, cfadj."""
+    df = pd.read_csv(path, parse_dates=["date"])
+    close = df.pivot(index="date", columns="ticker", values="close").sort_index()
+    cfadj = df.pivot(index="date", columns="ticker", values="cfadj").sort_index()
+    return close, cfadj
 
 
-def position_value(quote_by_key, position, date, price_history, r):
-    """
-    Net mark-to-market value of the whole position on `date`: long
-    component value minus short index value. Returns (value, in_dark_zone)
-    where in_dark_zone is True if ANY leg was priced via the BS fallback
-    that day (not counted for a leg that's simply settled at expiry).
-    """
-    in_dark_zone = False
-    total = 0.0
-
-    for leg in [position["index"]] + position["components"]:
-        if leg["ticker"] not in price_history.columns or date not in price_history.index:
-            return None, None
-        S = price_history.loc[date, leg["ticker"]]
-        if pd.isna(S):
-            return None, None
-
-        call_mark, put_mark, quote_source = mark_leg(quote_by_key, leg, date, S, r)
-        if quote_source == "fallback":
-            in_dark_zone = True
-
-        leg_value = leg["units"] * (call_mark + put_mark)
-        total += -leg_value if leg["side"] == "short" else leg_value
-
-    return total, in_dark_zone
+def load_contract_quotes(options_path, positions):
+    """Quotes for the exact contracts held, keyed by strike."""
+    legs = [l for p in positions for l in [p["index"]] + p["components"]]
+    df = pd.read_parquet(options_path, filters=[("ticker", "in", sorted({l["ticker"] for l in legs}))])
+    df = df[df["exdate"].isin({l["exdate"] for l in legs}) & (df["best_bid"] <= df["best_offer"])]
+    return {(r.ticker, r.exdate, r.cp_flag, r.strike_price, r.date): r for r in df.itertuples(index=False)}
 
 
-def entry_exit_cashflow(quote_by_key, position, date, is_entry):
-    """
-    Realistic entry/exit cash flow using actual bid-ask: short legs
-    (index) sell at bid, long legs (components) buy at offer on entry;
-    reversed on a signal-driven exit. Returns the net cash flow (positive
-    = cash received), or None if a real quote isn't available to
-    transact at (shouldn't happen for entry/signal-exit dates, since
-    both fall inside the real-quote DTE window by construction).
-    """
-    total = 0.0
-    for leg in [position["index"]] + position["components"]:
-        row = quote_by_key.get((leg["ticker"], leg["exdate"], date))
-        if row is None:
-            return None
-
-        if leg["side"] == "short":
-            price = row.call_bid + row.put_bid if is_entry else row.call_offer + row.put_offer
-            sign = 1 if is_entry else -1
+def quote_leg(quotes, leg, date, close, cfadj, entry_date):
+    """Return {"C": (bid, mid, offer), "P": (...)} per entry-date contract, and a BS flag."""
+    t = leg["ticker"]
+    split = cfadj.at[date, t] / cfadj.at[entry_date, t]
+    S = close.at[date, t] * split          # spot in entry-date share terms
+    T = (leg["exdate"] - date).days / 365
+    out, modelled = {}, False
+    for cp, name in (("C", "call"), ("P", "put")):
+        K = leg[name + "_strike"]
+        if T <= 0:
+            v = max(S - K, 0.0) if cp == "C" else max(K - S, 0.0)
+            out[cp] = (v, v, v)
+            continue
+        # after a split the listed strikes are rescaled, so use the model
+        q = quotes.get((t, leg["exdate"], cp, K, date)) if np.isclose(split, 1) else None
+        if q is not None:
+            if q.impl_volatility > 0:
+                leg[name + "_iv"] = q.impl_volatility
+            mid = (q.best_bid + q.best_offer) / 2
+            leg[name + "_half"] = (q.best_offer - q.best_bid) / 2
+            out[cp] = (q.best_bid, mid, q.best_offer)
         else:
-            price = row.call_offer + row.put_offer if is_entry else row.call_bid + row.put_bid
-            sign = -1 if is_entry else 1
+            mid = bs_price(S, K, T, config.RISK_FREE_RATE, leg[name + "_iv"], name)
+            half = min(leg[name + "_half"], mid)
+            out[cp] = (mid - half, mid, mid + half)
+            modelled = True
+    return out, modelled
 
-        total += sign * leg["units"] * price
-    return total
 
-
-def simulate_trade(quote_by_key, by_ticker_date, price_history, weights_by_quarter,
-                    entry_date, signal_exit_date, trade_id, min_components=50):
-    position = build_position(by_ticker_date, price_history, weights_by_quarter, entry_date, min_components)
-    if position is None:
-        return None, None
-
-    all_legs = [position["index"]] + position["components"]
-    earliest_expiry = min(leg["exdate"] for leg in all_legs)
-    close_date = min(signal_exit_date, earliest_expiry)
-    close_reason = "contract_expiry" if earliest_expiry <= signal_exit_date else "signal_exit"
-
-    trading_dates = price_history.loc[entry_date:close_date].index
-
-    entry_cash = entry_exit_cashflow(quote_by_key, position, entry_date, is_entry=True)
-    if entry_cash is None:
-        return None, None
-
-    daily_rows = []
-    prev_value = None
-    for date in trading_dates:
-        value, in_dark_zone = position_value(quote_by_key, position, date, price_history, config.RISK_FREE_RATE)
-        if value is None:
-            continue
-        daily_pnl = 0.0 if prev_value is None else value - prev_value
-        daily_rows.append({
-            "date": date,
-            "trade_id": trade_id,
-            "position_value": value,
-            "daily_pnl": daily_pnl,
-            "in_dark_zone": in_dark_zone,
-        })
-        prev_value = value
-
-    if close_reason == "signal_exit":
-        exit_cash = entry_exit_cashflow(quote_by_key, position, close_date, is_entry=False)
-        exit_cash = exit_cash if exit_cash is not None else 0.0
-    else:
-        # settlement at expiry: intrinsic value, no bid-ask, already
-        # captured as the final day's position_value in daily_rows
-        exit_cash = 0.0
-
-    trade_summary = {
-        "trade_id": trade_id,
-        "entry_date": entry_date,
-        "close_date": close_date,
-        "close_reason": close_reason,
+def simulate_trade(quotes, position, close, cfadj, entry_date, signal_exit_date, trade_id):
+    legs = [position["index"]] + position["components"]
+    expiry = min(l["exdate"] for l in legs)
+    end = min(signal_exit_date, expiry)
+    dates = close.loc[entry_date:end].index
+    rows, prev = [], 0.0
+    for i, date in enumerate(dates):
+        mid_value = trade_value = 0.0
+        modelled = False
+        for leg in legs:
+            sign = -1 if leg["side"] == "short" else 1
+            px, m = quote_leg(quotes, leg, date, close, cfadj, entry_date)
+            modelled |= m
+            for bid, mid, offer in px.values():
+                mid_value += sign * leg["units"] * mid
+                # price paid to open (first day) or received to close (last day)
+                buying = (sign == 1) == (i == 0)
+                trade_value += sign * leg["units"] * (offer if buying else bid)
+        if i == 0:
+            entry_value = trade_value
+            pnl, prev = mid_value - entry_value, mid_value
+        elif i == len(dates) - 1:
+            pnl = trade_value - prev
+        else:
+            pnl, prev = mid_value - prev, mid_value
+        rows.append({"date": date, "trade_id": trade_id, "daily_pnl": pnl, "in_dark_zone": modelled})
+    summary = {
+        "trade_id": trade_id, "entry_date": entry_date, "close_date": dates[-1],
+        "close_reason": "contract_expiry" if expiry <= signal_exit_date else "signal_exit",
         "num_components": len(position["components"]),
-        "entry_cash": entry_cash,
-        "exit_cash": exit_cash,
+        "total_pnl": sum(r["daily_pnl"] for r in rows),
     }
-    # total realized P&L = entry cashflow + sum of daily mark-to-market
-    # moves (already includes the jump to intrinsic value at expiry, if
-    # that's how the trade closed) + exit cashflow if closed via signal
-    trade_summary["total_pnl"] = entry_cash + sum(r["daily_pnl"] for r in daily_rows) + exit_cash
-
-    return daily_rows, trade_summary
+    return rows, summary
 
 
-def run_position_level_backtest(
-    straddles_path=DEFAULT_STRADDLES_PATH,
-    signal_path=DEFAULT_SIGNAL_PATH,
-    price_path=None,
-    min_components=50,
-):
-    straddles = load_raw_straddles(straddles_path)
-    price_history = load_price_history(price_path)
-    trade_windows = get_trade_windows(signal_path)
-
-    print("Building fast lookup indexes (one-time cost)...")
-    quote_by_key, by_ticker_date = build_straddle_lookup(straddles)
-
+def run_position_level_backtest(straddles_path, options_path, signal_path, price_path,
+                                min_components=50, notional=1_000_000):
+    _, by_ticker_date = build_straddle_lookup(load_raw_straddles(straddles_path))
+    close, cfadj = load_raw_prices(price_path)
     weights = load_quarterly_weights(DEFAULT_WEIGHTS_PATH)
-    weights_by_quarter = {
-        q: dict(zip(g["ticker"], g["weight"])) for q, g in weights.groupby("quarter")
-    }
+    by_quarter = {q: dict(zip(g["ticker"], g["weight"])) for q, g in weights.groupby("quarter")}
 
-    all_daily_rows = []
-    all_trade_summaries = []
-
-    for trade_id, (entry_date, signal_exit_date) in enumerate(trade_windows, start=1):
-        daily_rows, trade_summary = simulate_trade(
-            quote_by_key, by_ticker_date, price_history, weights_by_quarter,
-            entry_date, signal_exit_date, trade_id, min_components,
-        )
-        if daily_rows is None:
-            print(f"Trade {trade_id} ({entry_date.date()}): skipped, couldn't assemble a usable position")
+    built = []
+    for entry, exit_ in get_trade_windows(signal_path):
+        pos = build_position(by_ticker_date, close, by_quarter, entry, min_components)
+        if pos is None:
+            print(f"{entry.date()}: skipped")
             continue
-        all_daily_rows.extend(daily_rows)
-        all_trade_summaries.append(trade_summary)
-        print(
-            f"Trade {trade_id} ({entry_date.date()} -> {trade_summary['close_date'].date()}, "
-            f"{trade_summary['close_reason']}): P&L = {trade_summary['total_pnl']:,.2f}"
-        )
+        # scale to a fixed index notional per trade
+        scale = notional / close.at[entry, config.INDEX_TICKER]
+        for leg in [pos["index"]] + pos["components"]:
+            leg["units"] *= scale
+        built.append((entry, exit_, pos))
 
-    daily_df = pd.DataFrame(all_daily_rows)
-    trades_df = pd.DataFrame(all_trade_summaries)
-    return daily_df, trades_df
+    quotes = load_contract_quotes(options_path, [p for _, _, p in built])
+    rows, trades = [], []
+    for n, (entry, exit_, pos) in enumerate(built, 1):
+        r, s = simulate_trade(quotes, pos, close, cfadj, entry, exit_, n)
+        rows += r
+        trades.append(s)
+    return pd.DataFrame(rows), pd.DataFrame(trades)
 
 
-def summarize(daily_df, trades_df):
-    total_pnl = trades_df["total_pnl"].sum()
-    win_rate = (trades_df["total_pnl"] > 0).mean()
-    daily_pnl = daily_df.groupby("date")["daily_pnl"].sum()
-    sharpe = daily_pnl.mean() / daily_pnl.std() * np.sqrt(252) if daily_pnl.std() > 0 else np.nan
-
-    cumulative = daily_pnl.cumsum()
-    drawdown = cumulative - cumulative.cummax()
-    max_drawdown = drawdown.min()
-    calmar = (daily_pnl.mean() * 252) / abs(max_drawdown) if max_drawdown < 0 else np.nan
-
-    expired_pct = (trades_df["close_reason"] == "contract_expiry").mean()
-    dark_zone_pct = daily_df["in_dark_zone"].mean()
-
-    print(f"\nTotal position-level P&L: {total_pnl:,.2f}")
-    print(f"Number of trades: {len(trades_df)}")
-    print(f"Win rate: {win_rate:.2%}")
-    print(f"Sharpe: {sharpe:.2f}")
-    print(f"Max drawdown: {max_drawdown:,.2f}")
-    print(f"Calmar: {calmar:.2f}")
-    print(f"Trades closed at contract expiry (not signal exit): {expired_pct:.1%}")
-    print(f"Trading days marked via BS dark-zone fallback: {dark_zone_pct:.1%}")
+def summarize(daily_df, trades_df, signal_path, notional=1_000_000):
+    all_dates = pd.read_csv(signal_path, parse_dates=["date"])["date"]
+    pnl = daily_df.groupby("date")["daily_pnl"].sum().reindex(all_dates, fill_value=0.0)
+    cum = pnl.cumsum()
+    dd = (cum - cum.cummax().clip(lower=0)).min()
+    print(f"Total P&L: {cum.iloc[-1]:,.0f}")
+    print(f"Trades: {len(trades_df)}, win rate: {(trades_df.total_pnl > 0).mean():.1%}")
+    print(f"Sharpe (all days): {pnl.mean() / pnl.std() * np.sqrt(252):.2f}")
+    print(f"Max drawdown: {dd:,.0f} ({dd / notional:.1%} of notional)")
+    print(f"Days with any modelled mark: {daily_df.in_dark_zone.mean():.1%}")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Real position-level P&L for the dispersion trade.")
-    parser.add_argument("--straddles-path", default=DEFAULT_STRADDLES_PATH)
-    parser.add_argument("--signal-path", default=DEFAULT_SIGNAL_PATH)
-    parser.add_argument("--price-path", required=True)
-    parser.add_argument("--min-components", type=int, default=50)
-    parser.add_argument("--daily-output-path", default=DEFAULT_OUTPUT_PATH)
-    parser.add_argument("--trades-output-path", default=DEFAULT_TRADES_OUTPUT_PATH)
-    args = parser.parse_args()
-
-    daily_df, trades_df = run_position_level_backtest(
-        straddles_path=args.straddles_path,
-        signal_path=args.signal_path,
-        price_path=args.price_path,
-        min_components=args.min_components,
-    )
-
-    daily_df.to_csv(args.daily_output_path, index=False)
-    trades_df.to_csv(args.trades_output_path, index=False)
-    print(f"\nSaved {len(daily_df):,} daily rows to {args.daily_output_path}")
-    print(f"Saved {len(trades_df):,} trade summaries to {args.trades_output_path}")
-
-    summarize(daily_df, trades_df)
+    p = argparse.ArgumentParser()
+    p.add_argument("--straddles-path", default=DEFAULT_STRADDLES_PATH)
+    p.add_argument("--options-path", default="data/options_historical_data_full.parquet")
+    p.add_argument("--signal-path", default=DEFAULT_SIGNAL_PATH)
+    p.add_argument("--price-path", required=True, help="unadjusted closes with cfadj")
+    a = p.parse_args()
+    daily, trades = run_position_level_backtest(a.straddles_path, a.options_path, a.signal_path, a.price_path)
+    daily.to_csv(DEFAULT_OUTPUT_PATH, index=False)
+    trades.to_csv(DEFAULT_TRADES_OUTPUT_PATH, index=False)
+    summarize(daily, trades, a.signal_path)
 
 
 if __name__ == "__main__":

@@ -3,3 +3,6 @@ data/backup_data/
 data/options_historical_data_full.csv
 data/atm_straddles.csv
 *.parquet
+data/secprd.csv
+data/raw_closes.csv
+data/secids.txt

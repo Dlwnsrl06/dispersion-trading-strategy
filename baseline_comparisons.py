@@ -8,7 +8,7 @@ from backtest import run_backtest, summarize_backtest
 history = pd.read_csv("data/correlation_history.csv", parse_dates=["date"])
 history = history.set_index("date").sort_index()
 
-baseline_df = history[["spread"]].copy()
+baseline_df = history[["spread"]].assign(implied=history["implied_correlation"])
 baseline_df["position"] = 1
 
 print("=== Always-in-position baseline ===")
