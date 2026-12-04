@@ -11,7 +11,7 @@ Correlation Risk: Evidence from Equity Options." *Journal of Finance*, 64(3),
 2015-10-01 to 2025-08-29 (2,493 trading days), `ENTRY_ZSCORE=1.25`,
 `EXIT_ZSCORE=-0.5`.
 
-**Summary:** timing the correlation spread helps in a proxy backtest, but that
+**Summary:** timing the correlation spread helps in a proxy backtest, but the
 result does not carry over to actual option positions. Before costs the option
 trade roughly breaks even. After bid-ask costs it loses money.
 
